@@ -1,32 +1,56 @@
 import { GoogleGenAI } from "@google/genai";
 import { Connection } from "../types.ts";
 
-// Always use a named parameter for the API key and rely on process.env.API_KEY
-const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+// Initialize lazily to prevent crashing the entire application at startup if API key is missing
+let aiInstance: GoogleGenAI | null = null;
+
+const getAIInstance = (): GoogleGenAI | null => {
+  if (aiInstance) return aiInstance;
+  
+  // Try to read from process.env (Vite compile-time replacement) or window global override
+  const apiKey = process.env.API_KEY || (window as any).GEMINI_API_KEY || "";
+  
+  if (!apiKey) {
+    console.warn("[Gemini] API Key is missing. AI Troubleshooting is disabled.");
+    return null;
+  }
+  
+  try {
+    aiInstance = new GoogleGenAI({ apiKey });
+    return aiInstance;
+  } catch (error) {
+    console.error("[Gemini] Failed to initialize GoogleGenAI client:", error);
+    return null;
+  }
+};
 
 export const getSmartConfigHelp = async (connection: Connection) => {
+  const client = getAIInstance();
+  if (!client) {
+    return "AI Troubleshoot is currently unavailable because no Gemini API Key is configured.\n\nTo enable this feature, set the GEMINI_API_KEY environment variable when building the application.";
+  }
+
   const prompt = `Provide a professional connection advice or troubleshooting checklist for a ${connection.type} connection. 
   Target: ${connection.host}
   Protocol/Details: ${connection.protocol || 'Default RDP'}
   Return the advice as a structured list of 3-4 key points.`;
 
   try {
-    const response = await ai.models.generateContent({
+    const response = await client.models.generateContent({
       model: 'gemini-3-flash-preview',
       contents: prompt,
       config: {
         thinkingConfig: { thinkingBudget: 0 }
       }
     });
-    // Directly access the .text property from GenerateContentResponse
     return response.text;
   } catch (error) {
     console.error("Gemini Error:", error);
-    return "Error retrieving AI assistance.";
+    return "Error retrieving AI assistance from Gemini.";
   }
 };
 
-// Updated generateRdpFile to accept optional username, domain, password, and port
+// Generates RDP file configuration
 export const generateRdpFile = (connection: Connection) => {
   const port = connection.port || '3389';
   const fullAddress = port !== '3389' ? `${connection.host}:${port}` : connection.host;

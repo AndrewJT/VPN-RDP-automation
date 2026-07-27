@@ -4,29 +4,104 @@ import os
 import subprocess
 import sys
 import mimetypes
+import base64
+import ctypes
+from ctypes import wintypes
 from pathlib import Path
 
 # Fix MIME types for ES6 modules
+mimetypes.add_type('application/javascript', '.js')
 mimetypes.add_type('application/javascript', '.ts')
 mimetypes.add_type('application/javascript', '.tsx')
 
 CONFIG_FILE = Path.home() / ".netconnect_pro.json"
 
+# Windows DPAPI implementation
+class DATA_BLOB(ctypes.Structure):
+    _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+def encrypt_password(password: str) -> str:
+    """Encrypts a string using Windows DPAPI and base64 encodes it."""
+    if not password:
+        return ""
+    try:
+        data = password.encode('utf-8')
+        in_blob = DATA_BLOB(len(data), ctypes.cast(ctypes.create_string_buffer(data), ctypes.POINTER(ctypes.c_char)))
+        out_blob = DATA_BLOB()
+        if ctypes.windll.crypt32.CryptProtectData(ctypes.byref(in_blob), None, None, None, None, 0, ctypes.byref(out_blob)):
+            encrypted_data = ctypes.string_at(out_blob.pbData, out_blob.cbData)
+            ctypes.windll.kernel32.LocalFree(out_blob.pbData)
+            return base64.b64encode(encrypted_data).decode('utf-8')
+    except Exception as e:
+        print(f"[DPAPI] Encryption failed: {e}")
+    return password
+
+def decrypt_password(encrypted_base64: str) -> str:
+    """Decrypts a base64 encoded DPAPI encrypted string."""
+    if not encrypted_base64:
+        return ""
+    try:
+        encrypted_data = base64.b64decode(encrypted_base64)
+        in_blob = DATA_BLOB(len(encrypted_data), ctypes.cast(ctypes.create_string_buffer(encrypted_data), ctypes.POINTER(ctypes.c_char)))
+        out_blob = DATA_BLOB()
+        if ctypes.windll.crypt32.CryptUnprotectData(ctypes.byref(in_blob), None, None, None, None, 0, ctypes.byref(out_blob)):
+            decrypted_data = ctypes.string_at(out_blob.pbData, out_blob.cbData)
+            ctypes.windll.kernel32.LocalFree(out_blob.pbData)
+            return decrypted_data.decode('utf-8')
+    except Exception:
+        # Fallback to returning input if decryption fails (e.g. legacy plain text)
+        pass
+    return encrypted_base64
+
+def encrypt_rdp_password(password: str) -> str:
+    """Encrypts a password using DPAPI for use in an .rdp file (password 51:b: format)."""
+    if not password:
+        return ""
+    try:
+        # RDP expects the string in UTF-16LE, including a trailing null terminator
+        data = (password + "\x00").encode('utf-16-le')
+        in_blob = DATA_BLOB(len(data), ctypes.cast(ctypes.create_string_buffer(data), ctypes.POINTER(ctypes.c_char)))
+        out_blob = DATA_BLOB()
+        if ctypes.windll.crypt32.CryptProtectData(ctypes.byref(in_blob), None, None, None, None, 0, ctypes.byref(out_blob)):
+            encrypted_data = ctypes.string_at(out_blob.pbData, out_blob.cbData)
+            ctypes.windll.kernel32.LocalFree(out_blob.pbData)
+            # Return as uppercase hexadecimal string
+            return encrypted_data.hex().upper()
+    except Exception as e:
+        print(f"[RDP Encrypt] DPAPI failed: {e}")
+    return ""
+
+
 class NetConnectAPI:
     def __init__(self):
         self._window = None
+        self.active_processes = {}
 
     def set_window(self, window):
         self._window = window
 
     def load_config(self):
-        """Loads the configuration file from the user's home directory."""
+        """Loads configuration from user's home directory and decrypts passwords."""
         if os.path.exists(CONFIG_FILE):
             try:
                 with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
                     content = f.read()
+                    config = json.loads(content)
+                    
+                    # Decrypt identity vault credentials
+                    if "identities" in config:
+                        for iden in config["identities"]:
+                            if "password" in iden:
+                                iden["password"] = decrypt_password(iden["password"])
+                                
+                    # Decrypt connection profiles credentials
+                    if "connections" in config:
+                        for conn in config["connections"]:
+                            if "password" in conn:
+                                conn["password"] = decrypt_password(conn["password"])
+                                
                     print(f"[Engine] Config loaded from {CONFIG_FILE}")
-                    return content
+                    return json.dumps(config)
             except Exception as e:
                 print(f"[Engine] Error loading config: {e}")
                 return None
@@ -34,12 +109,26 @@ class NetConnectAPI:
         return None
 
     def save_config(self, config_json):
-        """Saves the current configuration to the user's home directory."""
+        """Saves current configuration and encrypts password fields."""
         if not config_json or len(config_json) < 10:
             return False
         try:
+            config = json.loads(config_json)
+            
+            # Encrypt identity vault credentials
+            if "identities" in config:
+                for iden in config["identities"]:
+                    if "password" in iden:
+                        iden["password"] = encrypt_password(iden["password"])
+                        
+            # Encrypt connection profiles credentials
+            if "connections" in config:
+                for conn in config["connections"]:
+                    if "password" in conn:
+                        conn["password"] = encrypt_password(conn["password"])
+                        
             with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
-                f.write(config_json)
+                f.write(json.dumps(config, indent=2))
             return True
         except Exception as e:
             print(f"[Engine] Error saving config: {e}")
@@ -49,10 +138,8 @@ class NetConnectAPI:
         """Native save file dialog for export using non-deprecated API."""
         if not self._window: return False
         try:
-            # result can be a string or a list/tuple depending on version/OS
             result = self._window.create_file_dialog(webview.FileDialog.SAVE, file_types=('JSON Files (*.json)',), save_filename='netconnect_backup.json')
             if result:
-                # result is expected to be a string or a sequence containing a string
                 save_path = result[0] if isinstance(result, (list, tuple)) else result
                 with open(save_path, 'w', encoding='utf-8') as f:
                     f.write(config_json)
@@ -90,22 +177,120 @@ class NetConnectAPI:
                 return False
         return True
 
-    def launch_rdp(self, host, username, password, domain='', port='3389'):
-        """Launches Windows MSTSC and injects credentials into the store temporarily."""
+    def check_host_status(self, host, port=None):
+        """Checks if a host/port is reachable via TCP or ping."""
+        import socket
+        if port:
+            try:
+                port = int(port)
+                with socket.create_connection((host, port), timeout=1.0) as s:
+                    return True
+            except Exception:
+                return False
+        else:
+            try:
+                res = subprocess.run(['ping', '-n', '1', '-w', '1000', host], capture_output=True, text=True, check=False)
+                return res.returncode == 0
+            except Exception:
+                return False
+
+    def launch_rdp(self, host, username, password, domain='', port='3389', connection_id=''):
+        """Launches Windows MSTSC by generating a temporary RDP file with encrypted credentials."""
         try:
-            credential_target = f"TERMSRV/{host}:{port}" if port and port != '3389' else f"TERMSRV/{host}"
-
-            subprocess.run(['cmdkey', '/delete', host], capture_output=True, check=False)
-            subprocess.run(['cmdkey', '/delete', credential_target], capture_output=True, check=False)
-
+            import tempfile
+            import threading
+            
+            full_address = f"{host}:{port}" if port and port != '3389' else host
+            prompt_for_creds = "0" if username else "1"
+            
+            content = f"""screen mode id:i:2
+use multimon:i:0
+desktopwidth:i:1920
+desktopheight:i:1080
+session bpp:i:32
+winposstr:s:0,3,0,0,800,600
+compression:i:1
+keyboardhook:i:2
+audiocapturemode:i:0
+videoplaybackmode:i:1
+connection type:i:7
+networkautodetect:i:1
+bandwidthautodetect:i:1
+displayconnectionbar:i:1
+enableworkspacereconnect:i:0
+disable wallpaper:i:0
+allow font smoothing:i:1
+allow desktop composition:i:1
+disable full window drag:i:0
+disable menu anims:i:0
+disable themes:i:0
+disable cursor setting:i:0
+bitmapcachepersistenable:i:1
+full address:s:{full_address}
+audiomode:i:0
+redirectprinters:i:1
+redirectcomports:i:0
+redirectsmartcards:i:1
+redirectclipboard:i:1
+redirectposdevices:i:0
+autoreconnection enabled:i:1
+authentication level:i:2
+negotiate security layer:i:1
+remoteapplicationmode:i:0
+alternate shell:s:
+shell working directory:s:
+gatewayhostname:s:
+gatewayusagemethod:i:4
+gatewaycredentialssource:i:4
+gatewayprofileusagemethod:i:0
+promptcredentialonce:i:1
+use redirection server name:i:0
+rdgiskdcproxy:i:0
+kdcproxyname:s:
+"""
+            if username:
+                content += f"username:s:{username}\n"
+            if domain:
+                content += f"domain:s:{domain}\n"
+            
+            # Encrypted RDP Password (if provided)
             if password:
-                port_str = f":{port}" if port and port !== '3389' else ""
-                targets = [host, f"TERMSRV/{host}{port_str}"]
-                user_display = f"{domain}\\{username}" if domain else username
-                for target in targets:
-                    subprocess.run(['cmdkey', '/add:' + target, '/user:' + user_display, '/pass:' + password], capture_output=True, check=False)
-            subprocess.Popen(['mstsc', f'/v:{host}{port_str}' if port_str else f'/v:{host}'])
+                enc_hex = encrypt_rdp_password(password)
+                if enc_hex:
+                    content += f"password 51:b:{enc_hex}\n"
+
+            # Create a temporary file
+            with tempfile.NamedTemporaryFile(suffix=".rdp", delete=False, mode="w", encoding="utf-8") as temp_f:
+                temp_f.write(content)
+                temp_path = temp_f.name
+
+            # Spawn MSTSC with the temporary file
+            proc = subprocess.Popen(['mstsc', temp_path])
+            if connection_id:
+                self.active_processes[connection_id] = proc
+            
+            # Delete the temp file and monitor when RDP closes
+            def monitor_rdp_and_cleanup(p, cid):
+                try:
+                    p.wait()
+                    if cid and self._window:
+                        js_code = f"window.dispatchEvent(new CustomEvent('session-closed', {{ detail: {{ id: '{cid}' }} }}));"
+                        self._window.evaluate_js(js_code)
+                except Exception as ex:
+                    print(f"[RDP Launcher] Process monitor failed: {ex}")
+                
+                # Cleanup temp file
+                try:
+                    import time
+                    time.sleep(5)
+                    if os.path.exists(temp_path):
+                        os.remove(temp_path)
+                except Exception as ex:
+                    print(f"[RDP Launcher] Temp cleanup failed: {ex}")
+                    
+            threading.Thread(target=monitor_rdp_and_cleanup, args=(proc, connection_id), daemon=True).start()
             return True
+            
         except Exception as e:
             print(f"[Engine] Native RDP Error: {e}")
             try:
@@ -114,33 +299,187 @@ class NetConnectAPI:
                 pass
             return False
 
-    def toggle_vpn(self, protocol, host, disconnect=False, sso=False, gateway=''):
+    def close_rdp(self, connection_id, host='', name=''):
+        """Terminates the MSTSC process corresponding to this connection by window title or process tracking."""
+        try:
+            # 1. Try stopping the tracked process object
+            if connection_id in self.active_processes:
+                proc = self.active_processes.get(connection_id)
+                if proc:
+                    try:
+                        proc.terminate()
+                        proc.kill()
+                    except:
+                        pass
+                    del self.active_processes[connection_id]
+
+            # 2. Kill by window title (using host or name) to handle detached mstsc processes
+            targets = []
+            if host:
+                targets.append(host)
+            if name:
+                targets.append(name)
+
+            for target in targets:
+                # Build powershell command to find and kill mstsc by window title
+                ps_cmd = f'Get-Process mstsc -ErrorAction SilentlyContinue | Where-Object {{ $_.MainWindowTitle -like "*{target}*" }} | Stop-Process -Force'
+                subprocess.run(["powershell", "-Command", ps_cmd], capture_output=True)
+                
+            return True
+        except Exception as e:
+            print(f"[Engine] Close RDP failed: {e}")
+        return False
+
+    def export_rdp_file(self, host, username, password, domain='', port='3389', name='connection'):
+        """Generates an RDP file with encrypted credentials and prompts user to save it."""
+        if not self._window: return False
+        try:
+            result = self._window.create_file_dialog(
+                webview.FileDialog.SAVE, 
+                file_types=('Remote Desktop Files (*.rdp)',), 
+                save_filename=f'{name}.rdp'
+            )
+            if result:
+                save_path = result[0] if isinstance(result, (list, tuple)) else result
+                
+                full_address = f"{host}:{port}" if port and port != '3389' else host
+                prompt_for_creds = "0" if username else "1"
+                
+                content = f"""screen mode id:i:2
+use multimon:i:0
+desktopwidth:i:1920
+desktopheight:i:1080
+session bpp:i:32
+winposstr:s:0,3,0,0,800,600
+full address:s:{full_address}
+compression:i:1
+keyboardhook:i:2
+audiocapturemode:i:0
+videoplaybackmode:i:1
+connection type:i:7
+displayconnectionbar:i:1
+username:s:{domain + '\\' + username if domain else username}
+shell working directory:s:
+disable wallpaper:i:1
+disable full window drag:i:1
+disable menu anims:i:1
+disable themes:i:0
+disable cursor setting:i:0
+bitmapcachepersistenable:i:1
+audiomode:i:0
+redirectprinters:i:1
+redirectcomports:i:0
+redirectsmartcards:i:1
+redirectclipboard:i:1
+redirectposdevices:i:0
+autoreconnection enabled:i:1
+authentication level:i:2
+prompt for credentials:i:{prompt_for_creds}
+negotiate security layer:i:1
+remoteapplicationmode:i:0
+alternate shell:s:
+shell working directory:s:
+gatewayhostname:s:
+gatewayusagemethod:i:4
+gatewaycredentialssource:i:4
+gatewayprofileusagemethod:i:0
+promptcredentialonce:i:1
+use redirection server name:i:0
+rdgiskdcproxy:i:0
+kdcproxyname:s:
+"""
+                if password:
+                    enc_hex = encrypt_rdp_password(password)
+                    if enc_hex:
+                        content += f"password 51:b:{enc_hex}\n"
+                
+                with open(save_path, 'w', encoding='utf-8') as f:
+                    f.write(content)
+                
+                print(f"[Engine] Exported RDP file to {save_path}")
+                return True
+        except Exception as e:
+            print(f"[Engine] Export RDP failed: {e}")
+        return False
+
+
+    def toggle_vpn(self, protocol, host, username='', password='', disconnect=False, sso=False, gateway='', port='', name=''):
         """Orchestrates different VPN client binaries based on protocol."""
         try:
             action = "disconnect" if disconnect else "connect"
-            print(f"[Engine] Toggling {protocol} for {host} (Action: {action}, SSO: {sso}, Gateway: {gateway})")
+            print(f"[Engine] Toggling {protocol} for {host} (Action: {action}, SSO: {sso}, Gateway: {gateway}, Port: {port}, Name: {name})")
             
             if protocol == "FortiClient":
+                # 1. Check for FortiVPN.exe first (modern command-line client)
+                vpn_paths = [
+                    r"C:\Program Files\Fortinet\FortiClient\FortiVPN.exe",
+                    r"C:\Program Files (x86)\Fortinet\FortiClient\FortiVPN.exe"
+                ]
+                forti_vpn = next((p for p in vpn_paths if os.path.exists(p)), None)
+                
+                # Verify if this version of FortiVPN actually supports command-line mode
+                supports_cli = False
+                if forti_vpn:
+                    try:
+                        res = subprocess.run([forti_vpn, "--cli", "--list"], capture_output=True, text=True, timeout=1.0)
+                        # If option 'cli' is not recognized, it will print an error containing the text
+                        supports_cli = "Option 'cli' does not exist" not in res.stderr and "Option 'cli' does not exist" not in res.stdout
+                    except Exception:
+                        pass
+
+                if forti_vpn and supports_cli and not sso:
+                    tunnel_name = name or host
+                    if disconnect:
+                        cmd = [forti_vpn, "--cli", "--disconnect", "--tunnel", tunnel_name]
+                        subprocess.Popen(cmd, cwd=os.path.dirname(forti_vpn))
+                    else:
+                        cmd = [forti_vpn, "--cli", "--connect", "--tunnel", tunnel_name]
+                        if username:
+                            cmd.extend(["--username", username])
+                        if password:
+                            cmd.extend(["--password", password])
+                        subprocess.Popen(cmd, cwd=os.path.dirname(forti_vpn))
+                    return {"success": True}
+                
+                # 2. Fall back to FortiSSLVPNcli.exe (legacy/tools standalone command-line client)
                 cli_paths = [
                     r"C:\Program Files\Fortinet\FortiClient\FortiSSLVPNcli.exe",
-                    r"C:\Program Files (x86)\Fortinet\FortiClient\FortiSSLVPNcli.exe"
+                    r"C:\Program Files (x86)\Fortinet\FortiClient\FortiSSLVPNcli.exe",
+                    r"C:\Program Files (x86)\Fortinet\FortiSSLVPN Client\FortiSSLVPNcli.exe",
+                    r"C:\Program Files\Fortinet\FortiSSLVPN Client\FortiSSLVPNcli.exe",
+                    r"C:\Program Files\Fortinet\FortiClient\VPNClient\FortiSSLVPNcli.exe",
+                    r"C:\Program Files (x86)\Fortinet\FortiClient\VPNClient\FortiSSLVPNcli.exe"
                 ]
                 exe = next((p for p in cli_paths if os.path.exists(p)), None)
                 target = gateway or host
+                if port:
+                    target = f"{target}:{port}"
                 if exe and not sso:
-                    subprocess.Popen([exe, action, "-h", target])
-                    return True
+                    if disconnect:
+                        subprocess.Popen([exe, "disconnect"], cwd=os.path.dirname(exe))
+                    else:
+                        cmd = [exe, "connect", "-h", target]
+                        if username:
+                            user_pass = f"{username}:{password}" if password else username
+                            cmd.extend(["-u", user_pass])
+                        subprocess.Popen(cmd, cwd=os.path.dirname(exe))
+                    return {"success": True}
+                
+                # 3. Fall back to opening the full GUI Client (with cwd set to prevent Electron crash)
                 gui = r"C:\Program Files\Fortinet\FortiClient\FortiClient.exe"
                 if os.path.exists(gui):
-                    subprocess.Popen([gui])
-                    return True
+                    subprocess.Popen([gui], cwd=os.path.dirname(gui))
+                    return {"success": True}
+
+                return {"success": False, "error": "FortiClient application not found. Please install FortiClient or FortiClient SSL VPN Client to connect."}
 
             elif protocol == "OpenVPN":
                 exe = r"C:\Program Files\OpenVPN\bin\openvpn-gui.exe"
                 if os.path.exists(exe):
                     cmd_action = "disconnect_all" if disconnect else "connect"
                     subprocess.Popen([exe, "--command", cmd_action, host])
-                    return True
+                    return {"success": True}
+                return {"success": False, "error": "OpenVPN GUI client not found. Please install OpenVPN to connect."}
 
             elif protocol == "GlobalProtect":
                 cli_paths = [
@@ -150,8 +489,12 @@ class NetConnectAPI:
                 cli_exe = next((p for p in cli_paths if os.path.exists(p)), None)
                 target = gateway or host
                 if cli_exe and not sso:
-                    subprocess.Popen([cli_exe, "--connect", "--portal", target])
-                    return True
+                    if disconnect:
+                        # GlobalProtect disconnect CLI
+                        subprocess.Popen([cli_exe, "--disconnect"])
+                    else:
+                        subprocess.Popen([cli_exe, "--connect", "--portal", target])
+                    return {"success": True}
                 gui_paths = [
                     r"C:\Program Files\Palo Alto Networks\GlobalProtect\GlobalProtect.exe",
                     r"C:\Program Files\Palo Alto Networks\GlobalProtect\PanGPA.exe"
@@ -159,51 +502,100 @@ class NetConnectAPI:
                 gui = next((p for p in gui_paths if os.path.exists(p)), None)
                 if gui:
                     subprocess.Popen([gui])
-                    return True
+                    return {"success": True}
+                return {"success": False, "error": "Palo Alto Networks GlobalProtect client not found. Please install GlobalProtect to connect."}
 
             elif protocol == "AnyConnect":
                 cli_paths = [
                     r"C:\Program Files (x86)\Cisco\Cisco AnyConnect Secure Mobility Client\vpn.exe",
-                    r"C:\Program Files (x86)\Cisco\Cisco Secure Client\vpn.exe"
+                    r"C:\Program Files (x86)\Cisco\Cisco Secure Client\vpncli.exe",
+                    r"C:\Program Files (x86)\Cisco\Cisco Secure Client\vpn.exe",
+                    r"C:\Program Files\OpenConnect-GUI\openconnect.exe",
+                    r"C:\Program Files (x86)\OpenConnect-GUI\openconnect.exe"
                 ]
                 cli_exe = next((p for p in cli_paths if os.path.exists(p)), None)
                 target = gateway or host
                 if cli_exe and not sso:
-                    if disconnect:
-                        subprocess.Popen([cli_exe, "disconnect"])
+                    if "openconnect" in cli_exe.lower():
+                        if disconnect:
+                            subprocess.run(["taskkill", "/f", "/im", "openconnect.exe"], capture_output=True)
+                        else:
+                            cmd = [cli_exe, target, "-u", username]
+                            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, text=True)
+                            if password:
+                                proc.communicate(input=password)
                     else:
-                        subprocess.Popen([cli_exe, "connect", target])
-                    return True
+                        if disconnect:
+                            subprocess.Popen([cli_exe, "disconnect"])
+                        else:
+                            # Use Cisco vpncli.exe -s to connect and supply username & password via stdin in a separate thread
+                            # to prevent UI hang.
+                            import threading
+                            cmd = [cli_exe, "-s", "connect", target]
+                            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, text=True)
+                            input_data = f"{username}\n{password}\ny\n\n"
+                            
+                            def write_inputs(p, data):
+                                try:
+                                    p.stdin.write(data)
+                                    p.stdin.flush()
+                                except Exception:
+                                    pass
+                            
+                            threading.Thread(target=write_inputs, args=(proc, input_data), daemon=True).start()
+                    return {"success": True}
                 exe_paths = [
                     r"C:\Program Files (x86)\Cisco\Cisco AnyConnect Secure Mobility Client\vpnui.exe",
-                    r"C:\Program Files (x86)\Cisco\Cisco Secure Client\vpnui.exe"
+                    r"C:\Program Files (x86)\Cisco\Cisco Secure Client\UI\csc_ui.exe",
+                    r"C:\Program Files (x86)\Cisco\Cisco Secure Client\vpnui.exe",
+                    r"C:\Program Files\OpenConnect-GUI\openconnect-gui.exe",
+                    r"C:\Program Files (x86)\OpenConnect-GUI\openconnect-gui.exe"
                 ]
                 exe = next((p for p in exe_paths if os.path.exists(p)), None)
                 if exe:
-                    subprocess.Popen([exe])
-                    return True
+                    subprocess.Popen([exe], cwd=os.path.dirname(exe))
+                    return {"success": True}
+                return {"success": False, "error": "Cisco AnyConnect / Secure Client not found. Please install the Cisco Secure Client or download OpenConnect for Windows to connect."}
 
             elif protocol == "Citrix":
                 exe = r"C:\Program Files (x86)\Citrix\ICA Client\SelfServicePlugin\SelfService.exe"
                 if os.path.exists(exe):
                     subprocess.Popen([exe])
-                    return True
+                    return {"success": True}
+                return {"success": False, "error": "Citrix Workspace app not found. Please install Citrix Receiver / Workspace to connect."}
 
             elif protocol == "Parallels":
                 exe = r"C:\Program Files (x86)\Parallels\Parallels Access\prl_client_app.exe"
                 if os.path.exists(exe):
                     subprocess.Popen([exe])
-                    return True
+                    return {"success": True}
+                return {"success": False, "error": "Parallels Access client not found. Please install Parallels to connect."}
 
-            return True
+            return {"success": False, "error": f"Unsupported or unconfigured protocol: {protocol}."}
         except Exception as e:
             print(f"[Engine] VPN Native Error: {e}")
-            return False
+            return {"success": False, "error": f"Internal system error during connection attempt: {str(e)}"}
 
 def start_app():
     api = NetConnectAPI()
     template_dir = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
-    index_path = os.path.join(template_dir, 'index.html')
+    
+    # Check if running in development mode (e.g. main.py --dev)
+    dev_mode = "--dev" in sys.argv
+    
+    if dev_mode:
+        index_path = "http://localhost:3000"
+        print("[Engine] Running in dev mode, pointing to Vite dev server: http://localhost:3000")
+    else:
+        # Change working directory to template_dir so relative paths resolve correctly
+        os.chdir(template_dir)
+        # Check if dist/index.html exists (Vite build output)
+        if os.path.exists(os.path.join(template_dir, 'dist', 'index.html')):
+            index_path = 'dist/index.html'
+            print("[Engine] Running in production mode, loading built files from local server: dist/index.html")
+        else:
+            index_path = 'index.html'
+            print("[Engine] Running in fallback mode, loading raw: index.html")
 
     # Load initial config to check for devtools flag
     show_debug = False
@@ -226,8 +618,7 @@ def start_app():
     )
     
     api.set_window(window)
-    # devconsole can only be enabled at start time via debug=True
-    webview.start(debug=show_debug, gui='edgechromium')
+    webview.start(debug=show_debug, gui='edgechromium', http_server=True)
 
 if __name__ == '__main__':
     start_app()

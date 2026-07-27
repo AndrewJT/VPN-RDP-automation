@@ -1,112 +1,178 @@
-
-import React from 'react';
+import React, { useState } from 'react';
 import { 
   LayoutDashboard, 
   Monitor, 
-  ShieldCheck, 
+  ShieldAlert, 
+  KeyRound, 
   Settings, 
   Moon, 
   Sun,
   ChevronRight,
-  LogOut
+  ChevronLeft,
+  ShieldCheck,
+  Activity,
+  Terminal,
+  FileText
 } from 'lucide-react';
 
 interface LayoutProps {
   children: React.ReactNode;
-  activeTab: string;
+  activeTab: 'dashboard' | 'rdp' | 'vpn' | 'vault' | 'settings';
   setActiveTab: (tab: any) => void;
   theme: 'light' | 'dark';
   toggleTheme: () => void;
 }
 
 export const Layout: React.FC<LayoutProps> = ({ children, activeTab, setActiveTab, theme, toggleTheme }) => {
-  return (
-    <div className="flex h-screen overflow-hidden">
-      {/* Sidebar */}
-      <aside className="w-64 bg-white dark:bg-[#1e293b] border-r border-gray-200 dark:border-gray-800 flex flex-col transition-colors">
-        <div className="p-6">
-          <div className="flex items-center gap-3 mb-8">
-            <div className="w-10 h-10 bg-indigo-600 rounded-xl flex items-center justify-center shadow-lg shadow-indigo-500/20">
-              <ShieldCheck className="text-white w-6 h-6" />
-            </div>
-            <h1 className="font-bold text-xl tracking-tight text-gray-900 dark:text-white">NetConnect<span className="text-indigo-500">Pro</span></h1>
-          </div>
+  const [collapsed, setCollapsed] = useState(false);
 
-          <nav className="space-y-1">
-            <NavItem 
-              icon={<LayoutDashboard className="w-5 h-5" />} 
-              label="Dashboard" 
-              active={activeTab === 'dashboard'} 
-              onClick={() => setActiveTab('dashboard')} 
-            />
-            <NavItem 
-              icon={<Monitor className="w-5 h-5" />} 
-              label="RDP Connections" 
-              active={activeTab === 'rdp'} 
-              onClick={() => setActiveTab('rdp')} 
-            />
-            <NavItem 
-              icon={<ShieldCheck className="w-5 h-5" />} 
-              label="VPN Clients" 
-              active={activeTab === 'vpn'} 
-              onClick={() => setActiveTab('vpn')} 
-            />
-          </nav>
+  return (
+    <div className="flex h-screen w-screen overflow-hidden bg-slate-50 dark:bg-[#020617] text-slate-900 dark:text-slate-100 transition-colors duration-300">
+      
+      {/* Sidebar */}
+      <aside 
+        className={`relative flex flex-col border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 transition-all duration-300 z-10 ${
+          collapsed ? 'w-20' : 'w-72'
+        }`}
+      >
+        {/* Toggle Collapse Button */}
+        <button 
+          onClick={() => setCollapsed(!collapsed)}
+          className="absolute -right-3.5 top-8 flex h-7 w-7 items-center justify-center rounded-full border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-500 hover:text-indigo-600 dark:text-slate-400 dark:hover:text-indigo-400 shadow-md transition-all hover:scale-105"
+        >
+          {collapsed ? <ChevronRight size={14} /> : <ChevronLeft size={14} />}
+        </button>
+
+        {/* Logo Brand Header */}
+        <div className="flex items-center gap-3 px-6 py-8">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-gradient-to-tr from-indigo-600 to-indigo-500 text-white shadow-lg shadow-indigo-600/20">
+            <ShieldCheck size={22} className="animate-pulse" />
+          </div>
+          {!collapsed && (
+            <div className="flex flex-col animate-in fade-in duration-300">
+              <span className="text-sm font-black uppercase tracking-[0.25em] text-slate-950 dark:text-white leading-none">NetConnect</span>
+              <span className="text-[9px] font-black uppercase tracking-[0.4em] text-indigo-600 dark:text-indigo-400 mt-1.5 leading-none">Pro Console</span>
+            </div>
+          )}
         </div>
 
-        <div className="mt-auto p-6 space-y-4">
-          <div className="p-4 bg-indigo-50 dark:bg-indigo-900/20 rounded-2xl border border-indigo-100 dark:border-indigo-800/50">
-            <p className="text-xs font-semibold text-indigo-600 dark:text-indigo-400 uppercase tracking-wider mb-2">Support</p>
-            <p className="text-sm text-indigo-900/70 dark:text-indigo-200/70 leading-relaxed">Need help with your connections? Ask Gemini AI.</p>
-          </div>
+        {/* Sidebar Nav */}
+        <nav className="flex-1 space-y-1.5 px-4 py-4">
+          <SidebarNavItem 
+            icon={<LayoutDashboard size={20} />} 
+            label="Dashboard" 
+            active={activeTab === 'dashboard'} 
+            collapsed={collapsed}
+            onClick={() => setActiveTab('dashboard')} 
+          />
+          <SidebarNavItem 
+            icon={<Monitor size={20} />} 
+            label="Remote RDP" 
+            active={activeTab === 'rdp'} 
+            collapsed={collapsed}
+            onClick={() => setActiveTab('rdp')} 
+          />
+          <SidebarNavItem 
+            icon={<ShieldCheck size={20} />} 
+            label="VPN Gateways" 
+            active={activeTab === 'vpn'} 
+            collapsed={collapsed}
+            onClick={() => setActiveTab('vpn')} 
+          />
+          <SidebarNavItem 
+            icon={<KeyRound size={20} />} 
+            label="Identity Vault" 
+            active={activeTab === 'vault'} 
+            collapsed={collapsed}
+            onClick={() => setActiveTab('vault')} 
+          />
+        </nav>
 
-          <div className="flex items-center justify-between border-t border-gray-200 dark:border-gray-800 pt-6">
+        {/* Footer Area */}
+        <div className="mt-auto border-t border-slate-200 dark:border-slate-800 p-4 space-y-3">
+          <SidebarNavItem 
+            icon={<Settings size={20} />} 
+            label="System Settings" 
+            active={activeTab === 'settings'} 
+            collapsed={collapsed}
+            onClick={() => setActiveTab('settings')} 
+          />
+
+          <div className="flex items-center justify-between pt-2 border-t border-slate-100 dark:border-slate-900">
             <button 
               onClick={toggleTheme}
-              className="p-2 hover:bg-gray-100 dark:hover:bg-gray-800 rounded-lg text-gray-500 dark:text-gray-400 transition-colors"
+              className={`flex h-10 w-10 items-center justify-center rounded-xl text-slate-500 hover:text-indigo-600 dark:text-slate-400 dark:hover:text-indigo-400 hover:bg-slate-100 dark:hover:bg-slate-900 transition-colors ${
+                collapsed ? 'mx-auto' : ''
+              }`}
+              title={theme === 'light' ? 'Switch to Dark Mode' : 'Switch to Light Mode'}
             >
-              {theme === 'light' ? <Moon className="w-5 h-5" /> : <Sun className="w-5 h-5" />}
+              {theme === 'light' ? <Moon size={18} /> : <Sun size={18} className="text-amber-400" />}
             </button>
-            <button className="p-2 hover:bg-red-50 dark:hover:bg-red-900/20 rounded-lg text-gray-500 dark:text-red-400 transition-colors">
-              <LogOut className="w-5 h-5" />
-            </button>
+            
+            {!collapsed && (
+              <span className="text-[9px] font-bold font-mono tracking-widest text-slate-400 dark:text-slate-500 uppercase">
+                v2.4.0 Engine
+              </span>
+            )}
           </div>
         </div>
       </aside>
 
-      {/* Main Content */}
-      <main className="flex-1 overflow-y-auto bg-gray-50 dark:bg-[#0f172a] p-8">
-        <header className="flex justify-between items-center mb-8">
+      {/* Main Content Area */}
+      <main className="flex-1 flex flex-col overflow-hidden bg-slate-50 dark:bg-[#020617] scroll-smooth">
+        
+        {/* Subtle top indicator bar */}
+        <header className="h-16 shrink-0 border-b border-slate-200 dark:border-slate-900 bg-white/40 dark:bg-slate-950/20 backdrop-blur-md flex items-center justify-between px-8 lg:px-12 z-20">
           <div>
-            <h2 className="text-2xl font-bold dark:text-white capitalize">{activeTab}</h2>
-            <p className="text-gray-500 dark:text-gray-400 text-sm mt-1">Manage and monitor your secure network infrastructure.</p>
+            <h2 className="text-sm font-black uppercase tracking-[0.2em] text-slate-800 dark:text-slate-200">
+              {activeTab === 'dashboard' ? 'Overview' : activeTab} Panel
+            </h2>
           </div>
+          
           <div className="flex items-center gap-4">
-            <div className="relative group">
-               <img src="https://picsum.photos/seed/user1/40/40" className="w-10 h-10 rounded-full border-2 border-white dark:border-gray-800 shadow-sm" alt="User" />
-               <div className="absolute bottom-0 right-0 w-3 h-3 bg-green-500 border-2 border-white dark:border-gray-900 rounded-full"></div>
+            <div className="flex items-center gap-2 px-3 py-1.5 bg-emerald-500/10 dark:bg-emerald-500/5 text-emerald-600 dark:text-emerald-400 rounded-full border border-emerald-500/20 text-[10px] font-black uppercase tracking-wider">
+              <Activity size={10} className="animate-pulse" /> Engine Connected
             </div>
           </div>
         </header>
-        {children}
+
+        {/* Scrollable Container */}
+        <div className="flex-1 overflow-y-auto px-8 lg:px-12 py-10">
+          {children}
+        </div>
       </main>
     </div>
   );
 };
 
-const NavItem: React.FC<{ icon: React.ReactNode, label: string, active: boolean, onClick: () => void }> = ({ icon, label, active, onClick }) => (
-  <button 
-    onClick={onClick}
-    className={`w-full flex items-center justify-between px-4 py-3 rounded-xl transition-all duration-200 ${
-      active 
-        ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-600/20' 
-        : 'text-gray-500 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-800 hover:text-gray-900 dark:hover:text-white'
-    }`}
-  >
-    <div className="flex items-center gap-3">
-      {icon}
-      <span className="font-medium">{label}</span>
-    </div>
-    {active && <ChevronRight className="w-4 h-4 opacity-50" />}
-  </button>
-);
+interface SidebarNavItemProps {
+  icon: React.ReactNode;
+  label: string;
+  active: boolean;
+  collapsed: boolean;
+  onClick: () => void;
+}
+
+const SidebarNavItem: React.FC<SidebarNavItemProps> = ({ icon, label, active, collapsed, onClick }) => {
+  return (
+    <button 
+      onClick={onClick}
+      className={`w-full flex items-center p-3.5 rounded-xl transition-all duration-200 group text-left ${
+        active 
+          ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-600/10 font-bold' 
+          : 'text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-900/60 hover:text-slate-950 dark:hover:text-white'
+      } ${collapsed ? 'justify-center' : 'gap-4'}`}
+      title={collapsed ? label : undefined}
+    >
+      <div className={`transition-transform duration-200 ${active ? 'scale-110' : 'group-hover:scale-110'}`}>
+        {icon}
+      </div>
+      {!collapsed && (
+        <span className="text-xs font-bold tracking-wider uppercase flex-1 truncate">
+          {label}
+        </span>
+      )}
+      {active && !collapsed && <ChevronRight size={14} className="opacity-60 ml-auto" />}
+    </button>
+  );
+};

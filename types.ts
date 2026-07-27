@@ -82,6 +82,16 @@ export interface Connection {
   note?: string;
   createdAt?: number;
   updatedAt?: number;
+  minutesConnected?: number;
+  connectionCount?: number;
+  isActive?: boolean;
+  activeSessionStart?: number;
+}
+
+export interface AppSettings {
+  showRdpGroups: boolean;
+  showVpnGroups: boolean;
+  showPlaceholderCards: boolean;
 }
 
 export interface AppConfig {
@@ -107,4 +117,5 @@ export interface AppConfig {
   notes: ConnectionNote[];
   pythonSync: boolean;
   showDevTools: boolean;
+  settings?: AppSettings;
 }
