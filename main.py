@@ -72,6 +72,72 @@ def encrypt_rdp_password(password: str) -> str:
     return ""
 
 
+def set_clipboard_text(text):
+    """Copies text to the Windows Clipboard safely."""
+    try:
+        import win32clipboard
+        win32clipboard.OpenClipboard()
+        win32clipboard.EmptyClipboard()
+        win32clipboard.SetClipboardText(text)
+        win32clipboard.CloseClipboard()
+        print(f"[Clipboard] Successfully copied host: {text}")
+    except Exception:
+        try:
+            # Fallback to powershell clip command
+            subprocess.run(["powershell", "-Command", f"Set-Clipboard -Value '{text}'"], capture_output=True, creationflags=0x08000000)
+            print(f"[Clipboard] Powershell fallback copied: {text}")
+        except Exception as ex:
+            print(f"[Clipboard] Copy failed: {ex}")
+
+
+def launch_gui_clean(exe_path, args=None, cwd=None):
+    """Launches a GUI application with clean environment variables (excluding PyInstaller's sys._MEIPASS) and correct CWD."""
+    orig_env = dict(os.environ)
+    orig_cwd = os.getcwd()
+    target_dir = cwd or os.path.dirname(exe_path)
+    try:
+        # Clean current environment temporarily
+        meipass = getattr(sys, '_MEIPASS', None)
+        if meipass and 'PATH' in os.environ:
+            paths = os.environ['PATH'].split(os.pathsep)
+            paths = [p for p in paths if meipass not in p]
+            os.environ['PATH'] = os.pathsep.join(paths)
+        for var in ['PYTHONPATH', 'PYTHONHOME', 'PYTHONNOUSERSITE', '_MEIPASS2']:
+            os.environ.pop(var, None)
+        
+        # Temporarily change working directory so Windows looks in the app's install directory for its DLL dependencies
+        if os.path.exists(target_dir):
+            os.chdir(target_dir)
+
+        # Spawn application
+        if args:
+            # For args, subprocess.Popen with correct CWD and env is more reliable on Windows than startfile
+            env = os.environ.copy()
+            cmd = [exe_path] + args
+            subprocess.Popen(cmd, cwd=target_dir, env=env)
+            print(f"[Launcher] Successfully clean-spawned with args: {cmd}")
+        else:
+            # Spawn via startfile to launch as standard Windows shell process
+            os.startfile(exe_path)
+            print(f"[Launcher] Successfully clean-startfiled (CWD={target_dir}): {exe_path}")
+        return True
+    except Exception as e:
+        print(f"[Launcher] Clean launch failed: {e}. Trying Popen fallback...")
+        try:
+            env = os.environ.copy()
+            cmd = [exe_path] + (args or [])
+            subprocess.Popen(cmd, cwd=target_dir, env=env)
+            return True
+        except Exception as ex:
+            print(f"[Launcher] Fallback failed: {ex}")
+    finally:
+        # Restore original environment and working directory
+        os.environ.clear()
+        os.environ.update(orig_env)
+        os.chdir(orig_cwd)
+    return False
+
+
 class NetConnectAPI:
     def __init__(self):
         self._window = None
@@ -194,12 +260,19 @@ class NetConnectAPI:
             except Exception:
                 return False
 
-    def launch_rdp(self, host, username, password, domain='', port='3389', connection_id=''):
+    def launch_rdp(self, host, username, password, domain='', port='3389', connection_id='', name=''):
         """Launches Windows MSTSC by generating a temporary RDP file with encrypted credentials."""
         try:
             import tempfile
             import threading
             
+            # Clear cached credentials in Windows Credential Manager to prevent username/password conflicts
+            try:
+                subprocess.run(["cmdkey", f"/delete:TERMSRV/{host}"], capture_output=True, creationflags=0x08000000)
+                subprocess.run(["cmdkey", f"/delete:{host}"], capture_output=True, creationflags=0x08000000)
+            except Exception as e:
+                print(f"[RDP Launcher] Stored credential purge failed: {e}")
+
             full_address = f"{host}:{port}" if port and port != '3389' else host
             prompt_for_creds = "0" if username else "1"
             
@@ -269,13 +342,10 @@ kdcproxyname:s:
             if connection_id:
                 self.active_processes[connection_id] = proc
             
-            # Delete the temp file and monitor when RDP closes
-            def monitor_rdp_and_cleanup(p, cid):
+            # Delete the temp file (runs after wrapper exits)
+            def monitor_rdp_and_cleanup(p):
                 try:
                     p.wait()
-                    if cid and self._window:
-                        js_code = f"window.dispatchEvent(new CustomEvent('session-closed', {{ detail: {{ id: '{cid}' }} }}));"
-                        self._window.evaluate_js(js_code)
                 except Exception as ex:
                     print(f"[RDP Launcher] Process monitor failed: {ex}")
                 
@@ -287,8 +357,52 @@ kdcproxyname:s:
                         os.remove(temp_path)
                 except Exception as ex:
                     print(f"[RDP Launcher] Temp cleanup failed: {ex}")
-                    
-            threading.Thread(target=monitor_rdp_and_cleanup, args=(proc, connection_id), daemon=True).start()
+
+            # Monitor actual RDP window existence by title in background to handle detached processes
+            def monitor_rdp_window(cid, target_host, target_name, win):
+                import time
+                
+                # 1. Wait for window to appear (up to 60 seconds)
+                window_detected = False
+                for _ in range(30):  # 30 * 2s = 60s
+                    time.sleep(2)
+                    ps_cmd = f'@(Get-Process mstsc -ErrorAction SilentlyContinue | Where-Object {{ $_.MainWindowTitle -like "*{target_host}*" -or $_.MainWindowTitle -like "*{target_name}*" -or $_.MainWindowTitle -like "*Remote Desktop Connection*" }}).Count'
+                    try:
+                        res = subprocess.run(["powershell", "-Command", ps_cmd], capture_output=True, text=True, creationflags=0x08000000)
+                        count = int(res.stdout.strip() or "0")
+                        if count > 0:
+                            window_detected = True
+                            print(f"[RDP Monitor] RDP Window detected for connection {cid}.")
+                            break
+                    except Exception as ex:
+                        print(f"[RDP Monitor] Appearance check error: {ex}")
+                
+                if not window_detected:
+                    print(f"[RDP Monitor] RDP window for connection {cid} did not appear within 60 seconds. Exiting monitor.")
+                    # Fallback reset in case it failed
+                    if win:
+                        js_code = f"window.dispatchEvent(new CustomEvent('session-closed', {{ detail: {{ id: '{cid}' }} }}));"
+                        win.evaluate_js(js_code)
+                    return
+
+                # 2. Once appeared, monitor for closure
+                while True:
+                    time.sleep(6)  # Check every 6 seconds
+                    ps_cmd = f'@(Get-Process mstsc -ErrorAction SilentlyContinue | Where-Object {{ $_.MainWindowTitle -like "*{target_host}*" -or $_.MainWindowTitle -like "*{target_name}*" -or $_.MainWindowTitle -like "*Remote Desktop Connection*" }}).Count'
+                    try:
+                        res = subprocess.run(["powershell", "-Command", ps_cmd], capture_output=True, text=True, creationflags=0x08000000)
+                        count = int(res.stdout.strip() or "0")
+                        if count == 0:
+                            print(f"[RDP Monitor] RDP Window closed for connection {cid}.")
+                            if win:
+                                js_code = f"window.dispatchEvent(new CustomEvent('session-closed', {{ detail: {{ id: '{cid}' }} }}));"
+                                win.evaluate_js(js_code)
+                            break
+                    except Exception as ex:
+                        print(f"[RDP Monitor] Window check error: {ex}")
+
+            threading.Thread(target=monitor_rdp_and_cleanup, args=(proc,), daemon=True).start()
+            threading.Thread(target=monitor_rdp_window, args=(connection_id, host, name, self._window), daemon=True).start()
             return True
             
         except Exception as e:
@@ -462,14 +576,14 @@ kdcproxyname:s:
                         if username:
                             user_pass = f"{username}:{password}" if password else username
                             cmd.extend(["-u", user_pass])
-                        subprocess.Popen(cmd, cwd=os.path.dirname(exe))
+                        subprocess.Popen(cmd, cwd=os.path.dirname(exe), creationflags=0x08000000)
                     return {"success": True}
                 
-                # 3. Fall back to opening the full GUI Client (with cwd set to prevent Electron crash)
+                # 3. Fall back to opening the full GUI Client (using launch_gui_clean to bypass PyInstaller DLL environment hijack crashes)
                 gui = r"C:\Program Files\Fortinet\FortiClient\FortiClient.exe"
                 if os.path.exists(gui):
-                    subprocess.Popen([gui], cwd=os.path.dirname(gui))
-                    return {"success": True}
+                    if launch_gui_clean(gui):
+                        return {"success": True}
 
                 return {"success": False, "error": "FortiClient application not found. Please install FortiClient or FortiClient SSL VPN Client to connect."}
 
@@ -477,8 +591,8 @@ kdcproxyname:s:
                 exe = r"C:\Program Files\OpenVPN\bin\openvpn-gui.exe"
                 if os.path.exists(exe):
                     cmd_action = "disconnect_all" if disconnect else "connect"
-                    subprocess.Popen([exe, "--command", cmd_action, host])
-                    return {"success": True}
+                    if launch_gui_clean(exe):
+                        return {"success": True}
                 return {"success": False, "error": "OpenVPN GUI client not found. Please install OpenVPN to connect."}
 
             elif protocol == "GlobalProtect":
@@ -490,10 +604,9 @@ kdcproxyname:s:
                 target = gateway or host
                 if cli_exe and not sso:
                     if disconnect:
-                        # GlobalProtect disconnect CLI
-                        subprocess.Popen([cli_exe, "--disconnect"])
+                        subprocess.Popen([cli_exe, "--disconnect"], creationflags=0x08000000)
                     else:
-                        subprocess.Popen([cli_exe, "--connect", "--portal", target])
+                        subprocess.Popen([cli_exe, "--connect", "--portal", target], creationflags=0x08000000)
                     return {"success": True}
                 gui_paths = [
                     r"C:\Program Files\Palo Alto Networks\GlobalProtect\GlobalProtect.exe",
@@ -501,75 +614,104 @@ kdcproxyname:s:
                 ]
                 gui = next((p for p in gui_paths if os.path.exists(p)), None)
                 if gui:
-                    subprocess.Popen([gui])
-                    return {"success": True}
+                    if launch_gui_clean(gui):
+                        return {"success": True}
                 return {"success": False, "error": "Palo Alto Networks GlobalProtect client not found. Please install GlobalProtect to connect."}
 
             elif protocol == "AnyConnect":
                 cli_paths = [
-                    r"C:\Program Files (x86)\Cisco\Cisco AnyConnect Secure Mobility Client\vpn.exe",
+                    r"C:\Program Files\Cisco\Cisco Secure Client\vpncli.exe",
+                    r"C:\Program Files\Cisco\Cisco Secure Client\vpn.exe",
                     r"C:\Program Files (x86)\Cisco\Cisco Secure Client\vpncli.exe",
                     r"C:\Program Files (x86)\Cisco\Cisco Secure Client\vpn.exe",
-                    r"C:\Program Files\OpenConnect-GUI\openconnect.exe",
-                    r"C:\Program Files (x86)\OpenConnect-GUI\openconnect.exe"
+                    r"C:\Program Files\Cisco\Cisco AnyConnect Secure Mobility Client\vpncli.exe",
+                    r"C:\Program Files\Cisco\Cisco AnyConnect Secure Mobility Client\vpn.exe",
+                    r"C:\Program Files (x86)\Cisco\Cisco AnyConnect Secure Mobility Client\vpn.exe"
                 ]
                 cli_exe = next((p for p in cli_paths if os.path.exists(p)), None)
-                target = gateway or host
-                if cli_exe and not sso:
-                    if "openconnect" in cli_exe.lower():
-                        if disconnect:
-                            subprocess.run(["taskkill", "/f", "/im", "openconnect.exe"], capture_output=True)
-                        else:
-                            cmd = [cli_exe, target, "-u", username]
-                            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, text=True)
-                            if password:
-                                proc.communicate(input=password)
-                    else:
-                        if disconnect:
-                            subprocess.Popen([cli_exe, "disconnect"])
-                        else:
-                            # Use Cisco vpncli.exe -s to connect and supply username & password via stdin in a separate thread
-                            # to prevent UI hang.
-                            import threading
-                            cmd = [cli_exe, "-s", "connect", target]
-                            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, text=True)
-                            input_data = f"{username}\n{password}\ny\n\n"
-                            
-                            def write_inputs(p, data):
-                                try:
-                                    p.stdin.write(data)
-                                    p.stdin.flush()
-                                except Exception:
-                                    pass
-                            
-                            threading.Thread(target=write_inputs, args=(proc, input_data), daemon=True).start()
+                
+                if disconnect:
+                    if cli_exe:
+                        subprocess.Popen([cli_exe, "disconnect"], creationflags=0x08000000)
+                    try:
+                        subprocess.run(["taskkill", "/f", "/im", "openconnect.exe"], capture_output=True, creationflags=0x08000000)
+                    except:
+                        pass
                     return {"success": True}
-                exe_paths = [
-                    r"C:\Program Files (x86)\Cisco\Cisco AnyConnect Secure Mobility Client\vpnui.exe",
-                    r"C:\Program Files (x86)\Cisco\Cisco Secure Client\UI\csc_ui.exe",
-                    r"C:\Program Files (x86)\Cisco\Cisco Secure Client\vpnui.exe",
-                    r"C:\Program Files\OpenConnect-GUI\openconnect-gui.exe",
-                    r"C:\Program Files (x86)\OpenConnect-GUI\openconnect-gui.exe"
-                ]
-                exe = next((p for p in exe_paths if os.path.exists(p)), None)
-                if exe:
-                    subprocess.Popen([exe], cwd=os.path.dirname(exe))
-                    return {"success": True}
-                return {"success": False, "error": "Cisco AnyConnect / Secure Client not found. Please install the Cisco Secure Client or download OpenConnect for Windows to connect."}
+                else:
+                    # Copy host to clipboard to make manual entry inside GUI extremely fast & easy
+                    set_clipboard_text(host)
+                    
+                    exe_paths = [
+                        r"C:\Program Files\Cisco\Cisco Secure Client\UI\csc_ui.exe",
+                        r"C:\Program Files\Cisco\Cisco Secure Client\vpnui.exe",
+                        r"C:\Program Files (x86)\Cisco\Cisco AnyConnect Secure Mobility Client\vpnui.exe",
+                        r"C:\Program Files (x86)\Cisco\Cisco Secure Client\UI\csc_ui.exe",
+                        r"C:\Program Files (x86)\Cisco\Cisco Secure Client\vpnui.exe",
+                        r"C:\Program Files\OpenConnect-GUI\openconnect-gui.exe",
+                        r"C:\Program Files (x86)\OpenConnect-GUI\openconnect-gui.exe"
+                    ]
+                    exe = next((p for p in exe_paths if os.path.exists(p)), None)
+                    if exe:
+                        if launch_gui_clean(exe):
+                            return {"success": True}
+                    return {"success": False, "error": "Cisco AnyConnect / Secure Client not found. Please install the Cisco Secure Client to connect."}
 
             elif protocol == "Citrix":
                 exe = r"C:\Program Files (x86)\Citrix\ICA Client\SelfServicePlugin\SelfService.exe"
                 if os.path.exists(exe):
-                    subprocess.Popen([exe])
-                    return {"success": True}
+                    args = ["-init", "-createprovider", name or "CitrixStore", host]
+                    if launch_gui_clean(exe, args=args):
+                        return {"success": True}
                 return {"success": False, "error": "Citrix Workspace app not found. Please install Citrix Receiver / Workspace to connect."}
 
             elif protocol == "Parallels":
                 exe = r"C:\Program Files (x86)\Parallels\Parallels Access\prl_client_app.exe"
                 if os.path.exists(exe):
-                    subprocess.Popen([exe])
-                    return {"success": True}
+                    if launch_gui_clean(exe):
+                        return {"success": True}
                 return {"success": False, "error": "Parallels Access client not found. Please install Parallels to connect."}
+
+            elif protocol == "ZyXEL":
+                exe_paths = [
+                    r"C:\Program Files (x86)\ZyXEL\ZyWALL SecuExtender\SecuExtender.exe",
+                    r"C:\Program Files\ZyXEL\ZyWALL SecuExtender\SecuExtender.exe",
+                    r"C:\Program Files (x86)\ZyWALL SecuExtender\SecuExtender.exe",
+                    r"C:\Program Files\ZyWALL SecuExtender\SecuExtender.exe",
+                    r"C:\Program Files (x86)\ZyXEL\SecuExtender\SecuExtender.exe",
+                    r"C:\Program Files\ZyXEL\SecuExtender\SecuExtender.exe",
+                    r"C:\Program Files\ZyXEL\SecuExtender\SecuExtenderHelper.exe",
+                    r"C:\Program Files (x86)\ZyXEL\SecuExtender\SecuExtenderHelper.exe"
+                ]
+                
+                # Dynamic filesystem lookup to scan for ZyXEL / ZyWALL installations recursively
+                possible_dirs = [r"C:\Program Files", r"C:\Program Files (x86)"]
+                for p_dir in possible_dirs:
+                    if os.path.exists(p_dir):
+                        try:
+                            for sub in os.listdir(p_dir):
+                                sub_lower = sub.lower()
+                                if "zyxel" in sub_lower or "zywall" in sub_lower or "secuextender" in sub_lower:
+                                    full_sub = os.path.join(p_dir, sub)
+                                    if os.path.isdir(full_sub):
+                                        for root, dirs, files in os.walk(full_sub):
+                                            for f in files:
+                                                if f.lower() in ["secuextender.exe", "secuextenderhelper.exe"]:
+                                                    exe_paths.append(os.path.join(root, f))
+                        except Exception:
+                            pass
+
+                # De-duplicate paths and preserve order
+                unique_paths = []
+                for p in exe_paths:
+                    if p not in unique_paths and os.path.exists(p):
+                        unique_paths.append(p)
+
+                exe = unique_paths[0] if unique_paths else None
+                if exe:
+                    if launch_gui_clean(exe):
+                        return {"success": True}
+                return {"success": False, "error": "ZyWALL / ZyXEL SecuExtender client not found. Please verify your SecuExtender installation paths."}
 
             return {"success": False, "error": f"Unsupported or unconfigured protocol: {protocol}."}
         except Exception as e:

@@ -247,6 +247,56 @@ const App = () => {
   const [editingConnection, setEditingConnection] = useState<Connection | null>(null);
   const [modalDefaultType, setModalDefaultType] = useState<ConnectionType>(ConnectionType.RDP);
 
+  const [focusedGroup, setFocusedGroup] = useState<string | null>(null);
+
+  const handleFocusGroup = (groupName: string) => {
+    setFocusedGroup(groupName);
+    setActiveTab('rdp');
+  };
+
+  const handleLaunchConnectionById = async (id: string) => {
+    const conn = config.connections.find(c => c.id === id);
+    if (!conn) return;
+    
+    // Resolve identity
+    const linkedIdentity = config.identities.find(i => i.id === conn.identityId || i.id === conn.credentialId);
+    let user = conn.username || '';
+    let pass = conn.password || '';
+    let domain = conn.domain || '';
+    if (linkedIdentity) {
+      user = linkedIdentity.username;
+      pass = linkedIdentity.password || '';
+      domain = linkedIdentity.domain || '';
+    }
+
+    const py = (window as any).pywebview?.api;
+    if (py) {
+      try {
+        if (conn.type === ConnectionType.RDP) {
+          const res = await py.launch_rdp(
+            conn.host, 
+            user || 'Admin', 
+            pass, 
+            domain, 
+            conn.port || '3389',
+            conn.id,
+            conn.name || ''
+          );
+          if (typeof res === 'object' ? !!res.success : !!res) {
+            handleEditConnection(conn.id, {
+              lastConnected: Date.now(),
+              isActive: true,
+              activeSessionStart: Date.now(),
+              connectionCount: (conn.connectionCount || 0) + 1
+            });
+          }
+        }
+      } catch (e) {
+        console.error("External connection launch failed:", e);
+      }
+    }
+  };
+
   // Reusable custom dialog state
   const [dialog, setDialog] = useState<{
     isOpen: boolean;
@@ -494,6 +544,8 @@ const App = () => {
             onEdit={handleOpenEditModal}
             onCreate={handleOpenCreateModal}
             showConfirm={showConfirm}
+            onLaunchConnection={handleLaunchConnectionById}
+            onFocusGroup={handleFocusGroup}
           />
         )}
         
@@ -510,6 +562,9 @@ const App = () => {
             onUpdate={handleEditConnection}
             showConfirm={showConfirm}
             showPrompt={showPrompt}
+            focusedGroup={focusedGroup}
+            setFocusedGroup={handleFocusGroup}
+            onLaunchConnection={handleLaunchConnectionById}
           />
         )}
 
@@ -526,6 +581,9 @@ const App = () => {
             onUpdate={handleEditConnection}
             showConfirm={showConfirm}
             showPrompt={showPrompt}
+            focusedGroup={focusedGroup}
+            setFocusedGroup={handleFocusGroup}
+            onLaunchConnection={handleLaunchConnectionById}
           />
         )}
 

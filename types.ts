@@ -13,7 +13,8 @@ export enum VPNProtocol {
   GlobalProtect = 'GlobalProtect',
   AnyConnect = 'AnyConnect',
   Citrix = 'Citrix',
-  Parallels = 'Parallels'
+  Parallels = 'Parallels',
+  ZyXEL = 'ZyXEL'
 }
 
 export interface CredentialProfile {
